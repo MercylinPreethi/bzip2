@@ -28,6 +28,23 @@
 
 #include "bzlib_private.h"
 
+#if defined(__x86_64__) || (defined(_M_X64) && !defined(_M_ARM64EC))
+#define BZ_MTF_SSE2 1
+#include <emmintrin.h>
+#include <string.h>
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+static __inline int bz_mtf_ctz ( unsigned int x )
+{
+   unsigned long r;
+   _BitScanForward(&r, x);
+   return (int)r;
+}
+#else
+#define bz_mtf_ctz(x) __builtin_ctz(x)
+#endif
+#endif
+
 
 /*---------------------------------------------------*/
 /*--- Bit stream I/O                              ---*/
@@ -159,6 +176,11 @@ void generateMTFValues ( EState* s )
    wr = 0;
    zPend = 0;
    for (i = 0; i < s->nInUse; i++) yy[i] = (UChar) i;
+#ifdef BZ_MTF_SSE2
+   /* The vector search below reads whole 16-byte chunks; fill the unused
+      entries with values no symbol can have (every symbol is < nInUse). */
+   for (i = s->nInUse; i < 256; i++) yy[i] = (UChar) i;
+#endif
 
    for (i = 0; i < s->nblock; i++) {
       UChar ll_i;
@@ -186,6 +208,25 @@ void generateMTFValues ( EState* s )
             };
             zPend = 0;
          }
+#ifdef BZ_MTF_SSE2
+         {
+            /* Find ll_i (at index 1 or later, since yy[0] != ll_i), then move
+               the entries before it up by one: the same list as the loop below. */
+            const __m128i key = _mm_set1_epi8((char)ll_i);
+            Int32 off = 0;
+            unsigned int m = (unsigned int)_mm_movemask_epi8(_mm_cmpeq_epi8(
+                                _mm_loadu_si128((const __m128i*)yy), key)) & ~1u;
+            while (m == 0) {
+               off += 16;
+               m = (unsigned int)_mm_movemask_epi8(_mm_cmpeq_epi8(
+                      _mm_loadu_si128((const __m128i*)(yy + off)), key));
+            }
+            j = off + bz_mtf_ctz(m);
+            memmove(yy + 1, yy, (size_t)j);
+            yy[0] = ll_i;
+            mtfv[wr] = j+1; wr++; s->mtfFreq[j+1]++;
+         }
+#else
          {
             register UChar  rtmp;
             register UChar* ryy_j;
@@ -205,6 +246,7 @@ void generateMTFValues ( EState* s )
             j = ryy_j - &(yy[0]);
             mtfv[wr] = j+1; wr++; s->mtfFreq[j+1]++;
          }
+#endif
 
       }
    }
