@@ -342,6 +342,36 @@ void fallbackSort ( UInt32* fmap,
 /*---------------------------------------------*/
 
 /*---------------------------------------------*/
+#if defined(__x86_64__) || (defined(_M_X64) && !defined(_M_ARM64EC))
+#define BZ_MAINGTU_WIDE 1
+#include <emmintrin.h>
+#include <string.h>
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <stdlib.h>
+#define BZ_BSWAP64(x) _byteswap_uint64(x)
+#define BZ_BSWAP32(x) _byteswap_ulong(x)
+#define BZ_CTZ32(x)   bz_ctz32(x)
+static __inline int bz_ctz32 ( unsigned int x )
+{
+   unsigned long r;
+   _BitScanForward(&r, x);
+   return (int)r;
+}
+#define BZ_CLZ64(x)   bz_clz64(x)
+static __inline int bz_clz64 ( unsigned __int64 x )
+{
+   unsigned long r;
+   _BitScanReverse64(&r, x);
+   return 63 - (int)r;
+}
+#else
+#define BZ_BSWAP64(x) __builtin_bswap64(x)
+#define BZ_BSWAP32(x) __builtin_bswap32(x)
+#define BZ_CTZ32(x)   __builtin_ctz(x)
+#define BZ_CLZ64(x)   __builtin_clzll(x)
+#endif
+#endif
+
 static
 __inline__
 Bool mainGtU ( UInt32  i1, 
@@ -356,6 +386,57 @@ Bool mainGtU ( UInt32  i1,
    UInt16 s1, s2;
 
    AssertD ( i1 != i2, "mainGtU" );
+#ifdef BZ_MAINGTU_WIDE
+   /* The same comparisons, eight positions at a time. Bytes compare as
+      big-endian words (the first differing byte decides), and in the loop the
+      first difference in the order byte, quadrant, byte, quadrant ... decides,
+      so the result and the budget are those of the code below. All reads stay
+      within the BZ_N_OVERSHOOT copies after block[nblock] and
+      quadrant[nblock], like the byte-by-byte code. */
+   {
+      unsigned long long b1, b2;
+      unsigned int w1, w2;
+
+      memcpy(&b1, block + i1, 8); memcpy(&b2, block + i2, 8);
+      if (b1 != b2) return BZ_BSWAP64(b1) > BZ_BSWAP64(b2);
+      memcpy(&w1, block + i1 + 8, 4); memcpy(&w2, block + i2 + 8, 4);
+      if (w1 != w2) return BZ_BSWAP32(w1) > BZ_BSWAP32(w2);
+      i1 += 12; i2 += 12;
+
+      k = nblock + 8;
+      do {
+         unsigned int qdiff;
+         memcpy(&b1, block + i1, 8); memcpy(&b2, block + i2, 8);
+         qdiff = (unsigned int)_mm_movemask_epi8(_mm_cmpeq_epi16(
+                    _mm_loadu_si128((const __m128i*)(quadrant + i1)),
+                    _mm_loadu_si128((const __m128i*)(quadrant + i2)))) ^ 0xFFFFu;
+         if (b1 != b2) {
+            unsigned long long x1 = BZ_BSWAP64(b1), x2 = BZ_BSWAP64(b2);
+            int jb = BZ_CLZ64(x1 ^ x2) >> 3;          /* first differing byte */
+            if (qdiff != 0) {
+               int jq = BZ_CTZ32(qdiff) >> 1;         /* first differing quadrant */
+               if (jq < jb)
+                  return quadrant[i1 + jq] > quadrant[i2 + jq];
+            }
+            return x1 > x2;
+         }
+         if (qdiff != 0) {
+            int jq = BZ_CTZ32(qdiff) >> 1;
+            return quadrant[i1 + jq] > quadrant[i2 + jq];
+         }
+         i1 += 8; i2 += 8;
+
+         if (i1 >= nblock) i1 -= nblock;
+         if (i2 >= nblock) i2 -= nblock;
+
+         k -= 8;
+         (*budget)--;
+      }
+         while (k >= 0);
+
+      return False;
+   }
+#endif
    /* 1 */
    c1 = block[i1]; c2 = block[i2];
    if (c1 != c2) return (c1 > c2);
